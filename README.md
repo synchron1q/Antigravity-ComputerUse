@@ -2,7 +2,7 @@
 
 ![Antigravity Computer-Use Banner](assets/banner.jpg)
 
-# 🌌 Antigravity Computer-Use & Silent-Mode Bridge (`v0.3 Shield & Aura`)
+# 🌌 Antigravity Computer-Use & Silent-Mode Bridge (`v0.4 Precision & Compatibility`)
 
 **Ultra-Fast Hybrid C# (.NET 8 LTS) + Python MCP Gateway for Google Antigravity**
 
@@ -46,6 +46,7 @@
 
 1. **🌌 Переливающаяся голубо-синяя рамка экрана (Claude Computer-Use Style HUD)**
    - Реализована в [`HudOverlayService.cs`](src/AntigravityBridge.Core/Overlay/HudOverlayService.cs): поверх экрана создается 100% прозрачное для кликов (`WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE`) окно с плавной 30 FPS анимацией градиента **Голубой (`#00EEFF`) ↔ Синий (`#2563EB`) ↔ Голубой**.
+   - Окно защищено флагом `WDA_EXCLUDEFROMCAPTURE` (не попадает на скриншоты агента и не закрывает метки сетки/интерфейс), автоматически скрывается через `15` секунд бездействия (`auto_hide_seconds`) и уважает ручное отключение `set_overlay(visible=false)`.
    - В верхней центральной части экрана выводится плашка активного действия (`● ANTIGRAVITY COMPUTER-USE • ...`), а в точках клика мыши отрисовывается расходящийся голубо-синий импульс.
 2. **🔒 Обязательный запрос согласия на открытие программ и повышение прав (`PermissionGuard`)**
    - Реализован в [`PermissionDialog.cs`](src/AntigravityBridge.Core/Overlay/PermissionDialog.cs) и закреплен в правилах скилла [`.agents/skills/antigravity-bridge/SKILL.md`](.agents/skills/antigravity-bridge/SKILL.md).
@@ -65,9 +66,10 @@
    - **Детектор изменений экрана (`diff_percent`, `screen_changed`, `frame_hash`)**: за `<0.2 мс` через `LockBits` вычисляет 64-битный хэш FNV-1a и точный процент изменившихся областей экрана. Если экран не изменился (`0%`), возвращает кэшированный кадр мгновенно (`~6 мс`).
    - **Z-Order Occlusion Culling**: при композитном захвате отсекает невидимые окна, перекрытые полноэкранным окном сверху.
 
-3. **🖱️ Мгновенный аппаратный ввод (Batched Hardware HID Input)**
-   - Пакетная отправка текста любой длины через единый вызов ядра `Win32.SendInput` с `KEYEVENTF_UNICODE` (**0.3 мс на весь текст**, полная поддержка кириллицы без трогания буфера обмена).
-   - Абсолютная нормализация координат мыши `MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE` (`0..65535`) для DWM.
+3. **🖱️ Умный аппаратный ввод и скролл (ScanCode / Unicode / Clipboard & Chunked Wheel)**
+   - **Auto ScanCode + Clipboard fallback (`keyboard_action`)**: автоматически распознаёт RDP (`mstsc`), консоли (`conhost`, `cmd`, `powershell`, `WindowsTerminal`) и ВМ (`VirtualBoxVM`), отправляя ASCII через аппаратные ScanCode/VK (`VkKeyScanEx` + `MapVirtualKey`) вместо `KEYEVENTF_UNICODE`, который классические консоли/RDP часто отбрасывают. Для нативных GUI-окон и кириллицы по-прежнему работает мгновенный пакетный `KEYEVENTF_UNICODE` (**0.3 мс на весь текст**), а для длинных команд доступен режим `input_mode="clipboard"` с сохранением/восстановлением буфера.
+   - **Чанкованная прокрутка колеса (`mouse_action` `scroll`)**: тики `scroll_delta` дробятся порциями до 3 тиков (`360` единиц) с поддержкой `horizontal=true`, исключая обрезку в RDP/Qt и переполнение `Int16`.
+   - **%TEMP% кольцевая ротация кадров и UTF-8 stdio**: скриншоты сохраняются в `%TEMP%\antigravity_bridge_captures` (лимит `30` файлов по умолчанию), а MCP-сервер принудительно переключает `stdin`/`stdout` на `UTF-8`.
    - **Fail-Safe защита**: увод физического курсора мыши в угол `(0, 0)` мгновенно блокирует управление.
 
 4. **👻 Silent-Mode (Фоновая работа с внешними программами)**
@@ -119,16 +121,16 @@ flowchart LR
 | :--- | :---: | :--- |
 | **`execute_batch`** | **⚡ Turbo Macro** | **Выполнение цепочки любых действий + авто-ожидание окна + финальный скриншот за 1 вызов.** |
 | **`request_permission`** | **🛡️ Consent Guard** | **Обязательное голубо-синее окно запроса согласия на открытие программы или повышение прав (UAC).** |
-| **`set_overlay`** | **🌌 Cyan-Blue HUD** | **Управление переливающейся голубо-синей рамкой по краям экрана и текстом верхней плашки.** |
+| **`set_overlay`** | **🌌 Cyan-Blue HUD** | **Управление переливающейся голубо-синей рамкой (`WDA_EXCLUDEFROMCAPTURE`), текстом плашки и авто-скрытием (`auto_hide_seconds`).** |
 | **`launch_app`** | **⚡ App Runner** | **Запуск приложения (с обязательной проверкой согласия пользователя) и ожиданием `HWND`.** |
 | `screen_capture` | Vision | Скриншот экрана/области (~49 мс) с сеткой `(X, Y)`, курсором и `diff_percent`. |
 | `window_capture_silent` | **Silent Vision** | Скриншот окна (`HWND`) в фоне (~14 мс) без перехвата фокуса + разметка `[1..N]`. |
 | `list_windows` | Discovery | Мгновенный список открытых окон (~1.3 мс) через `QueryFullProcessImageName`. |
 | `inspect_window_ui` | **Silent UIA** | Пакетное чтение дерева элементов окна через UIA `CacheRequest`. |
-| `mouse_action` | Active HID | Глобальные действия мыши (`click`, `double_click`, `right_click`, `move`, `drag`, `scroll`) по `(x, y)` или `ui_element_id`. |
-| `keyboard_action` | Active HID | Мгновенный пакетный ввод Unicode/кириллического текста (<0.5 мс) и нажатие хоткеев. |
-| `silent_click` | **Silent HID** | Фоновый клик по относительным координатам окна через `PostMessage` без движения курсора. |
-| `silent_type` | **Silent HID** | Фоновый ввод текста (`WM_CHAR`) в дочерний `Edit`/`RichEdit` неактивного окна. |
+| `mouse_action` | Active HID | Глобальные действия мыши (`click`, `double_click`, `right_click`, `move`, `drag`, `scroll` с `horizontal`) по `(x, y)` или `ui_element_id`. |
+| `keyboard_action` | Active HID | Ввод текста (`input_mode`: `auto`, `scancode`, `unicode`, `clipboard`) и нажатие хоткеев с ScanCode. |
+| `silent_click` | **Silent HID** | Фоновый клик по относительным координатам окна через `PostMessage` с диагностикой `is_minimized` / `warning`. |
+| `silent_type` | **Silent HID** | Фоновый ввод текста (`WM_CHAR`) в дочерний `Edit`/`RichEdit` с диагностикой `is_minimized` / `warning`. |
 | `silent_automate_element` | **Silent UIA** | Вызов `InvokePattern` / `ValuePattern` / `TogglePattern` у элемента окна в фоне. |
 | `manage_window` | Window Mgmt | Управление окном (`focus`, `minimize`, `maximize`, `restore`, `show_no_activate`, `close`, `move_resize`). |
 
@@ -168,4 +170,4 @@ python tests/benchmark_speed.py
 
 ## 🇬🇧 Overview (EN)
 
-**Antigravity Bridge (`v0.3 Shield & Aura`)** is an ultra-low-latency hybrid **C# (.NET 8 LTS) + Python** Model Context Protocol (MCP) gateway for **Google Antigravity** on Windows, outperforming traditional single-step Computer-Use agents by **8x–25x** via native GDI+ overlays, `LockBits` perceptual frame diffing, batched `SendInput` Unicode injection, bulk UIA `CacheRequest` tree inspection, single-turn `execute_batch` pipelines, and a glowing Cyan↔Blue HUD with mandatory consent guards for safe desktop automation.
+**Antigravity Bridge (`v0.4 Precision & Compatibility`)** is an ultra-low-latency hybrid **C# (.NET 8 LTS) + Python** Model Context Protocol (MCP) gateway for **Google Antigravity** on Windows, outperforming traditional single-step Computer-Use agents by **8x–25x** via native GDI+ overlays, `LockBits` perceptual frame diffing, adaptive ScanCode/Unicode/Clipboard input (with RDP/`conhost`/VM support), chunked mouse scrolling, bulk UIA `CacheRequest` tree inspection, single-turn `execute_batch` pipelines, `%TEMP%` capture ring-buffer rotation, and a capture-excluded (`WDA_EXCLUDEFROMCAPTURE`) auto-hiding Cyan↔Blue HUD with mandatory consent guards.

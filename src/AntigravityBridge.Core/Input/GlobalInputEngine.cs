@@ -1,3 +1,4 @@
+using System.Text;
 using System.Windows.Forms;
 using AntigravityBridge.Core.Native;
 
@@ -143,30 +144,140 @@ public sealed class GlobalInputEngine
             Thread.Sleep(5);
         }
 
-        var input = new Win32.INPUT
+        int clamped = Math.Clamp(delta, -500, 500);
+        if (clamped == 0)
         {
-            type = Win32.INPUT_MOUSE,
-            U = new Win32.InputUnion
-            {
-                mi = new Win32.MOUSEINPUT
-                {
-                    dwFlags = horizontal ? Win32.MOUSEEVENTF_HWHEEL : Win32.MOUSEEVENTF_WHEEL,
-                    mouseData = delta * 120
-                }
-            }
-        };
-        Win32.SendInput(1, [input], Win32.INPUT.Size);
+            return new { action = "scroll", delta = 0, chunks = 0, horizontal };
+        }
 
-        return new { action = "scroll", delta, horizontal };
+        uint wheelFlag = horizontal ? Win32.MOUSEEVENTF_HWHEEL : Win32.MOUSEEVENTF_WHEEL;
+        int remaining = clamped;
+        int chunks = 0;
+
+        // Chunk large deltas into <=3 ticks per event to prevent Int16 overflow or RDP/Qt single-event clamping
+        while (remaining != 0)
+        {
+            int step = Math.Sign(remaining) * Math.Min(Math.Abs(remaining), 3);
+            var input = new Win32.INPUT
+            {
+                type = Win32.INPUT_MOUSE,
+                U = new Win32.InputUnion
+                {
+                    mi = new Win32.MOUSEINPUT
+                    {
+                        dwFlags = wheelFlag,
+                        mouseData = step * 120
+                    }
+                }
+            };
+            Win32.SendInput(1, [input], Win32.INPUT.Size);
+            remaining -= step;
+            chunks++;
+
+            if (remaining != 0)
+                Thread.Sleep(4);
+        }
+
+        return new { action = "scroll", delta = clamped, chunks, horizontal };
+    }
+
+    private static bool IsScanCodePreferredTarget(string cls, string proc)
+    {
+        if (cls is "TscShellContainerClass" or "IHWindowClass" or "OPContainerClass"
+            or "ConsoleWindowClass" or "CASCADIA_HOSTING_WINDOW_CLASS"
+            or "VirtualBoxVM" or "VMPlayerFrame")
+        {
+            return true;
+        }
+
+        string p = proc.Trim().ToLowerInvariant();
+        return p is "mstsc" or "conhost" or "cmd" or "powershell" or "pwsh"
+            or "windowsterminal" or "virtualboxvm" or "vmware-vmx";
+    }
+
+    private static bool IsPureAscii(string text)
+    {
+        foreach (char c in text)
+        {
+            if (c is '\r' or '\n' or '\t')
+                continue;
+            if (c < ' ' || c > '~')
+                return false;
+        }
+        return true;
     }
 
     /// <summary>
-    /// Batched hardware Unicode text entry via KEYEVENTF_UNICODE.
-    /// When delayMs == 0 (default), dispatches the entire string in a single kernel SendInput call (<0.5ms for 200 chars!).
+    /// Hardware keyboard text entry supporting Auto (ScanCode for RDP/consoles/VMs + batched Unicode for native UI),
+    /// explicit ScanCode/VK mode, Unicode mode, and Clipboard paste fallback.
     /// </summary>
-    public object TypeText(string text, int delayMs = 0, bool pressEnter = false)
+    public object TypeText(string text, int delayMs = 0, bool pressEnter = false, string inputMode = "auto")
     {
         EnsureFailSafe();
+
+        IntPtr fgHwnd = Win32.GetForegroundWindow();
+        string fgClass = string.Empty;
+        string fgProc = string.Empty;
+        uint fgThreadId = 0;
+        if (fgHwnd != IntPtr.Zero)
+        {
+            var sbClass = new StringBuilder(128);
+            Win32.GetClassName(fgHwnd, sbClass, sbClass.Capacity);
+            fgClass = sbClass.ToString();
+            fgThreadId = Win32.GetWindowThreadProcessId(fgHwnd, out uint fgPid);
+            fgProc = Win32.GetFastProcessName(fgPid);
+        }
+
+        string normalizedMode = (inputMode ?? "auto").Trim().ToLowerInvariant();
+
+        if (normalizedMode == "clipboard")
+        {
+            PasteViaClipboard(text);
+            if (pressEnter)
+            {
+                Thread.Sleep(15);
+                SendVirtualKey(0x0D);
+            }
+            return new
+            {
+                action = "type_text",
+                mode = "clipboard",
+                length = text.Length,
+                pressEnter,
+                target_window_class = fgClass,
+                target_process = fgProc
+            };
+        }
+
+        bool useScanCode = normalizedMode == "scancode"
+            || (normalizedMode == "auto" && IsScanCodePreferredTarget(fgClass, fgProc) && IsPureAscii(text));
+
+        if (useScanCode)
+        {
+            IntPtr fgHkl = fgThreadId != 0 ? Win32.GetKeyboardLayout(fgThreadId) : IntPtr.Zero;
+            if (fgHkl == IntPtr.Zero)
+                fgHkl = Win32.GetKeyboardLayout(0);
+            IntPtr usHkl = new(0x04090409);
+
+            int effDelay = normalizedMode == "auto" ? Math.Max(delayMs, 4) : delayMs;
+            SendScanCodeText(text, effDelay, fgHkl, usHkl);
+
+            if (pressEnter)
+            {
+                Thread.Sleep(Math.Max(effDelay, 10));
+                SendVirtualKey(0x0D);
+            }
+
+            return new
+            {
+                action = "type_text",
+                mode = normalizedMode == "auto" ? "scancode_auto" : "scancode",
+                length = text.Length,
+                pressEnter,
+                target_window_class = fgClass,
+                target_process = fgProc
+            };
+        }
 
         if (delayMs <= 0)
         {
@@ -180,33 +291,15 @@ public sealed class GlobalInputEngine
                     batch.Add(CreateVkInput(0x0D, down: false));
                     continue;
                 }
+                if (c == '\t')
+                {
+                    batch.Add(CreateVkInput(0x09, down: true));
+                    batch.Add(CreateVkInput(0x09, down: false));
+                    continue;
+                }
 
-                batch.Add(new Win32.INPUT
-                {
-                    type = Win32.INPUT_KEYBOARD,
-                    U = new Win32.InputUnion
-                    {
-                        ki = new Win32.KEYBDINPUT
-                        {
-                            wVk = 0,
-                            wScan = c,
-                            dwFlags = Win32.KEYEVENTF_UNICODE
-                        }
-                    }
-                });
-                batch.Add(new Win32.INPUT
-                {
-                    type = Win32.INPUT_KEYBOARD,
-                    U = new Win32.InputUnion
-                    {
-                        ki = new Win32.KEYBDINPUT
-                        {
-                            wVk = 0,
-                            wScan = c,
-                            dwFlags = Win32.KEYEVENTF_UNICODE | Win32.KEYEVENTF_KEYUP
-                        }
-                    }
-                });
+                batch.Add(CreateUnicodeInput(c, down: true));
+                batch.Add(CreateUnicodeInput(c, down: false));
             }
 
             if (pressEnter)
@@ -221,7 +314,15 @@ public sealed class GlobalInputEngine
                 Win32.SendInput((uint)arr.Length, arr, Win32.INPUT.Size);
             }
 
-            return new { action = "type_text", mode = "batched_kernel", length = text.Length, pressEnter };
+            return new
+            {
+                action = "type_text",
+                mode = "unicode_batched",
+                length = text.Length,
+                pressEnter,
+                target_window_class = fgClass,
+                target_process = fgProc
+            };
         }
 
         // Timed character-by-character fallback if delayMs > 0
@@ -233,25 +334,13 @@ public sealed class GlobalInputEngine
                 SendVirtualKey(0x0D);
                 continue;
             }
-
-            var down = new Win32.INPUT
+            if (c == '\t')
             {
-                type = Win32.INPUT_KEYBOARD,
-                U = new Win32.InputUnion
-                {
-                    ki = new Win32.KEYBDINPUT { wVk = 0, wScan = c, dwFlags = Win32.KEYEVENTF_UNICODE }
-                }
-            };
-            var up = new Win32.INPUT
-            {
-                type = Win32.INPUT_KEYBOARD,
-                U = new Win32.InputUnion
-                {
-                    ki = new Win32.KEYBDINPUT { wVk = 0, wScan = c, dwFlags = Win32.KEYEVENTF_UNICODE | Win32.KEYEVENTF_KEYUP }
-                }
-            };
+                SendVirtualKey(0x09);
+                continue;
+            }
 
-            Win32.SendInput(2, [down, up], Win32.INPUT.Size);
+            Win32.SendInput(2, [CreateUnicodeInput(c, down: true), CreateUnicodeInput(c, down: false)], Win32.INPUT.Size);
             Thread.Sleep(delayMs);
         }
 
@@ -261,8 +350,133 @@ public sealed class GlobalInputEngine
             SendVirtualKey(0x0D);
         }
 
-        return new { action = "type_text", mode = "sequential", length = text.Length, pressEnter };
+        return new
+        {
+            action = "type_text",
+            mode = "unicode_sequential",
+            length = text.Length,
+            pressEnter,
+            target_window_class = fgClass,
+            target_process = fgProc
+        };
     }
+
+    private void PasteViaClipboard(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return;
+
+        string? previousText = null;
+        RunOnStaThread(() =>
+        {
+            if (Clipboard.ContainsText())
+                previousText = Clipboard.GetText();
+            Clipboard.SetText(text);
+        });
+
+        Thread.Sleep(20);
+        SendHotkey("ctrl+v");
+        Thread.Sleep(50);
+
+        if (previousText != null)
+        {
+            RunOnStaThread(() => Clipboard.SetText(previousText));
+        }
+    }
+
+    private static void RunOnStaThread(Action action)
+    {
+        Exception? captured = null;
+        var t = new Thread(() =>
+        {
+            Win32.EnsureDefaultDesktop();
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                captured = ex;
+            }
+        })
+        {
+            IsBackground = true
+        };
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        t.Join(TimeSpan.FromSeconds(2));
+        if (captured != null)
+            throw new InvalidOperationException($"Clipboard operation failed: {captured.Message}", captured);
+    }
+
+    private static void SendScanCodeText(string text, int delayMs, IntPtr fgHkl, IntPtr usHkl)
+    {
+        var seq = new List<Win32.INPUT>(8);
+        foreach (char c in text)
+        {
+            if (c == '\r') continue;
+            if (c == '\n')
+            {
+                SendVirtualKey(0x0D);
+                if (delayMs > 0) Thread.Sleep(delayMs);
+                continue;
+            }
+            if (c == '\t')
+            {
+                SendVirtualKey(0x09);
+                if (delayMs > 0) Thread.Sleep(delayMs);
+                continue;
+            }
+
+            short vkShift = Win32.VkKeyScanEx(c, fgHkl);
+            if (vkShift == -1 && c is >= ' ' and <= '~')
+            {
+                vkShift = Win32.VkKeyScanEx(c, usHkl);
+            }
+
+            if (vkShift != -1)
+            {
+                ushort vk = (ushort)(vkShift & 0xFF);
+                int shiftState = (vkShift >> 8) & 0xFF;
+
+                seq.Clear();
+                if ((shiftState & 1) != 0) seq.Add(CreateVkInput(0xA0, down: true));
+                if ((shiftState & 2) != 0) seq.Add(CreateVkInput(0xA2, down: true));
+                if ((shiftState & 4) != 0) seq.Add(CreateVkInput(0xA4, down: true));
+
+                seq.Add(CreateVkInput(vk, down: true));
+                seq.Add(CreateVkInput(vk, down: false));
+
+                if ((shiftState & 4) != 0) seq.Add(CreateVkInput(0xA4, down: false));
+                if ((shiftState & 2) != 0) seq.Add(CreateVkInput(0xA2, down: false));
+                if ((shiftState & 1) != 0) seq.Add(CreateVkInput(0xA0, down: false));
+
+                Win32.SendInput((uint)seq.Count, seq.ToArray(), Win32.INPUT.Size);
+            }
+            else
+            {
+                Win32.SendInput(2, [CreateUnicodeInput(c, down: true), CreateUnicodeInput(c, down: false)], Win32.INPUT.Size);
+            }
+
+            if (delayMs > 0)
+                Thread.Sleep(delayMs);
+        }
+    }
+
+    private static Win32.INPUT CreateUnicodeInput(char c, bool down) =>
+        new()
+        {
+            type = Win32.INPUT_KEYBOARD,
+            U = new Win32.InputUnion
+            {
+                ki = new Win32.KEYBDINPUT
+                {
+                    wVk = 0,
+                    wScan = c,
+                    dwFlags = down ? Win32.KEYEVENTF_UNICODE : (Win32.KEYEVENTF_UNICODE | Win32.KEYEVENTF_KEYUP)
+                }
+            }
+        };
 
     public object SendHotkey(string keys)
     {
@@ -292,6 +506,8 @@ public sealed class GlobalInputEngine
         if (!down)
             flags |= Win32.KEYEVENTF_KEYUP;
 
+        ushort scanCode = (ushort)Win32.MapVirtualKey(vk, Win32.MAPVK_VK_TO_VSC);
+
         return new Win32.INPUT
         {
             type = Win32.INPUT_KEYBOARD,
@@ -300,6 +516,7 @@ public sealed class GlobalInputEngine
                 ki = new Win32.KEYBDINPUT
                 {
                     wVk = vk,
+                    wScan = scanCode,
                     dwFlags = flags
                 }
             }

@@ -232,6 +232,8 @@ public sealed class SilentModeEngine
         if (!Win32.IsWindow(rootHwnd))
             throw new ArgumentException($"Invalid HWND: 0x{hwndValue:X}");
 
+        var (isMinimized, warning) = GetBackgroundInputContext(rootHwnd);
+
         Win32.GetWindowRect(rootHwnd, out var rootRect);
         int screenX = rootRect.Left + relX;
         int screenY = rootRect.Top + relY;
@@ -278,7 +280,9 @@ public sealed class SilentModeEngine
             local_x = localX,
             local_y = localY,
             button,
-            double_click = doubleClick
+            double_click = doubleClick,
+            is_minimized = isMinimized,
+            warning
         };
     }
 
@@ -289,6 +293,7 @@ public sealed class SilentModeEngine
         if (!Win32.IsWindow(rootHwnd))
             throw new ArgumentException($"Invalid HWND: 0x{hwndValue:X}");
 
+        var (isMinimized, warning) = GetBackgroundInputContext(rootHwnd);
         IntPtr targetHwnd = ResolveTextInputChild(rootHwnd);
 
         if (!string.IsNullOrEmpty(text))
@@ -323,8 +328,39 @@ public sealed class SilentModeEngine
             target_hwnd = $"0x{targetHwnd.ToInt64():X}",
             text_length = text?.Length ?? 0,
             key,
-            press_enter = pressEnter
+            press_enter = pressEnter,
+            is_minimized = isMinimized,
+            warning
         };
+    }
+
+    private static (bool IsMinimized, string? Warning) GetBackgroundInputContext(IntPtr rootHwnd)
+    {
+        bool isMinimized = Win32.IsIconic(rootHwnd);
+        if (isMinimized)
+        {
+            return (
+                true,
+                "Target window is minimized (IsIconic=true). Background Win32 PostMessage input is usually ignored by minimized windows. Call manage_window(action='restore') first."
+            );
+        }
+
+        var sbClass = new StringBuilder(128);
+        Win32.GetClassName(rootHwnd, sbClass, sbClass.Capacity);
+        string cls = sbClass.ToString();
+
+        Win32.GetWindowThreadProcessId(rootHwnd, out uint pid);
+        string proc = Win32.GetFastProcessName(pid);
+
+        if (cls == "TscShellContainerClass" || proc.Equals("mstsc", StringComparison.OrdinalIgnoreCase))
+        {
+            return (
+                false,
+                "Target window is an RDP client (mstsc). Background PostMessage input may be ignored; prefer focusing the window and using global mouse_action / keyboard_action(input_mode='scancode')."
+            );
+        }
+
+        return (false, null);
     }
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<long, (long TimestampMs, List<UiElementInfo> Elements)> s_uiaCache = new();

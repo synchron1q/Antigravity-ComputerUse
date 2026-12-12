@@ -164,8 +164,9 @@ public sealed class NamedPipeRpcServer
             "ping" => new
             {
                 status = "pong",
-                engine = "AntigravityBridge.Core (.NET 8.0 Turbo + Cyan-Blue HUD)",
+                engine = "AntigravityBridge.Core (.NET 8.0 Turbo v0.4)",
                 overlay_active = _hud.IsEnabled,
+                auto_hide_seconds = _hud.AutoHideSeconds,
                 timestamp = DateTimeOffset.UtcNow.ToString("O")
             },
 
@@ -186,7 +187,8 @@ public sealed class NamedPipeRpcServer
                 gridStep: GetInt(p, "grid_step") ?? 200,
                 format: GetString(p, "format") ?? "jpeg",
                 quality: GetInt(p, "quality") ?? 82,
-                savePath: GetString(p, "save_path")),
+                savePath: GetString(p, "save_path"),
+                drawHud: GetBool(p, "draw_hud") ?? false),
 
             "capture_window_silent" => CaptureWindowWithOptionalSoM(p),
 
@@ -220,7 +222,8 @@ public sealed class NamedPipeRpcServer
             "keyboard_type" => _input.TypeText(
                 text: GetRequiredString(p, "text"),
                 delayMs: GetInt(p, "delay_ms") ?? 0,
-                pressEnter: GetBool(p, "press_enter") ?? false),
+                pressEnter: GetBool(p, "press_enter") ?? false,
+                inputMode: GetString(p, "input_mode") ?? "auto"),
 
             "keyboard_hotkey" => _input.SendHotkey(
                 keys: GetRequiredString(p, "keys")),
@@ -314,7 +317,7 @@ public sealed class NamedPipeRpcServer
 
     private void UpdateHudForMethod(string method, JsonElement? p)
     {
-        if (method is "ping" or "get_monitors" or "set_overlay")
+        if (method is "ping" or "get_monitors" or "set_overlay" or "list_windows")
             return;
 
         int? px = GetInt(p, "x");
@@ -327,7 +330,7 @@ public sealed class NamedPipeRpcServer
             "mouse_move" => $"🖱️ Перемещение курсора ({px ?? 0}, {py ?? 0})",
             "mouse_drag" => "🖱️ Перетаскивание (Drag & Drop)",
             "mouse_scroll" => "🖱️ Прокрутка колеса мыши",
-            "keyboard_type" => "⌨️ Аппаратный ввод текста (Unicode)",
+            "keyboard_type" => "⌨️ Аппаратный ввод текста",
             "keyboard_hotkey" => $"⌨️ Горячие клавиши: {GetString(p, "keys")}",
             "silent_click" => "👻 Silent-Mode: Фоновый клик",
             "silent_type" => "👻 Silent-Mode: Фоновый ввод текста",
@@ -346,8 +349,15 @@ public sealed class NamedPipeRpcServer
     {
         bool visible = GetBool(p, "visible") ?? true;
         string? status = GetString(p, "status_text");
-        _hud.SetOverlayVisible(visible, status);
-        return new { ok = true, visible, status_text = status };
+        int? autoHideSeconds = GetInt(p, "auto_hide_seconds");
+        _hud.SetOverlayVisible(visible, status, autoHideSeconds);
+        return new
+        {
+            ok = true,
+            visible,
+            status_text = status,
+            auto_hide_seconds = _hud.AutoHideSeconds
+        };
     }
 
     private object RequestExplicitPermission(JsonElement? p)
@@ -433,7 +443,8 @@ public sealed class NamedPipeRpcServer
                 gridStep: GetInt(p, "grid_step") ?? 200,
                 format: GetString(p, "format") ?? "jpeg",
                 quality: GetInt(p, "quality") ?? 82,
-                savePath: GetString(p, "save_path"));
+                savePath: GetString(p, "save_path"),
+                drawHud: GetBool(p, "draw_hud") ?? false);
         }
 
         sw.Stop();

@@ -15,6 +15,16 @@ from .safety import SafetyGuard
 from .vision import VisionProcessor
 
 
+def _ensure_utf8_stdio() -> None:
+    """Forces UTF-8 on stdio streams so Russian schema labels & tool output stay intact on Windows."""
+    for stream, err_mode in ((sys.stdin, "replace"), (sys.stdout, "strict"), (sys.stderr, "replace")):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors=err_mode)
+            except Exception:
+                pass
+
+
 class AntigravityBridgeServer:
     """MCP Server bridging Google Antigravity to the C# .NET 8 Native Windows Core."""
 
@@ -40,6 +50,7 @@ class AntigravityBridgeServer:
                         "grid_step": {"type": "integer", "default": 200, "description": "Grid spacing in pixels"},
                         "format": {"type": "string", "enum": ["jpeg", "png"], "default": "jpeg", "description": "Fast JPEG (default) or lossless PNG"},
                         "quality": {"type": "integer", "default": 82, "description": "JPEG quality (30..100)"},
+                        "draw_hud": {"type": "boolean", "default": False, "description": "Optionally embed HUD border inside captured image"},
                         "x": {"type": "integer", "description": "Optional crop region left X"},
                         "y": {"type": "integer", "description": "Optional crop region top Y"},
                         "width": {"type": "integer", "description": "Optional crop region width"},
@@ -122,6 +133,11 @@ class AntigravityBridgeServer:
                     "properties": {
                         "visible": {"type": "boolean", "default": True, "description": "Show or hide the Cyan-Blue HUD border"},
                         "status_text": {"type": "string", "description": "Custom status text displayed in the top-center HUD pill"},
+                        "auto_hide_seconds": {
+                            "type": "integer",
+                            "default": 15,
+                            "description": "Auto-hide HUD after N seconds of inactivity (0 = disable)",
+                        },
                     },
                 },
             },
@@ -190,7 +206,8 @@ class AntigravityBridgeServer:
                         "ui_element_id": {"type": "integer", "description": "Optional [id] from inspect_window_ui"},
                         "end_x": {"type": "integer", "description": "Destination X for drag"},
                         "end_y": {"type": "integer", "description": "Destination Y for drag"},
-                        "scroll_delta": {"type": "integer", "description": "Wheel ticks (+up / -down)"},
+                        "scroll_delta": {"type": "integer", "description": "Wheel ticks (+up / -down), safely chunked for RDP/Qt"},
+                        "horizontal": {"type": "boolean", "default": False, "description": "Scroll horizontally when action='scroll'"},
                         "duration_ms": {"type": "integer", "default": 0, "description": "0 = instant (<2ms), >0 = smooth interpolation"},
                     },
                     "required": ["action"],
@@ -199,8 +216,8 @@ class AntigravityBridgeServer:
             {
                 "name": "keyboard_action",
                 "description": (
-                    "Performs global keyboard actions: types full Unicode/Cyrillic text in a single batched kernel SendInput call (<1ms) "
-                    "or presses hotkey combinations (e.g. 'ctrl+c', 'alt+tab', 'win+r', 'enter')."
+                    "Performs global keyboard actions: types text (auto ScanCode/VK for RDP/consoles/VMs, batched Unicode "
+                    "for native GUI, or clipboard paste) and presses hotkeys (e.g. 'ctrl+c', 'alt+tab', 'win+r', 'enter')."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -208,7 +225,13 @@ class AntigravityBridgeServer:
                         "text": {"type": "string", "description": "Text to type (supports Cyrillic, English, symbols)"},
                         "hotkey": {"type": "string", "description": "Key or combination like 'ctrl+shift+esc', 'enter', 'alt+f4'"},
                         "press_enter": {"type": "boolean", "default": False, "description": "Press Enter after typing text"},
-                        "delay_ms": {"type": "integer", "default": 0, "description": "0 = single-batch kernel injection (<1ms)"},
+                        "delay_ms": {"type": "integer", "default": 0, "description": "0 = fastest mode (<1ms batched Unicode or ~4ms auto ScanCode)"},
+                        "input_mode": {
+                            "type": "string",
+                            "enum": ["auto", "unicode", "scancode", "clipboard"],
+                            "default": "auto",
+                            "description": "auto (scancode for RDP/consoles/VMs, unicode for GUI), unicode, scancode, or clipboard paste",
+                        },
                     },
                 },
             },
@@ -294,7 +317,7 @@ class AntigravityBridgeServer:
         if name == "screen_capture":
             fmt = args.get("format", "jpeg").lower()
             ext = "png" if fmt == "png" else "jpg"
-            save_path = str(self.vision.captures_dir / f"screen_{int(time.time() * 1000)}.{ext}")
+            save_path = str(self.vision.next_capture_path("screen", ext))
             call_args = {**args, "save_path": save_path}
             raw = self.core.call("capture_screen", call_args)
 
@@ -318,7 +341,7 @@ class AntigravityBridgeServer:
             hwnd = args["hwnd"]
             fmt = args.get("format", "jpeg").lower()
             ext = "png" if fmt == "png" else "jpg"
-            save_path = str(self.vision.captures_dir / f"window_{int(time.time() * 1000)}.{ext}")
+            save_path = str(self.vision.next_capture_path("window", ext))
 
             res = self.core.call(
                 "capture_window_silent",
@@ -343,6 +366,7 @@ class AntigravityBridgeServer:
                 "frame_hash": raw.get("frame_hash"),
                 "diff_percent": raw.get("diff_percent"),
                 "screen_changed": raw.get("screen_changed"),
+                "is_minimized": raw.get("is_minimized", False),
                 "saved_path": raw.get("saved_path") or save_path,
                 "annotated_ui_elements_count": len(ui_elements),
                 "ui_elements": ui_elements[:25],
@@ -353,7 +377,7 @@ class AntigravityBridgeServer:
             ]
 
         if name == "execute_batch":
-            save_path = str(self.vision.captures_dir / f"batch_{int(time.time() * 1000)}.jpg")
+            save_path = str(self.vision.next_capture_path("batch", "jpg"))
             call_args = {**args, "save_path": save_path}
             res = self.core.call("execute_batch", call_args)
             capture = res.pop("capture", None)
@@ -413,7 +437,12 @@ class AntigravityBridgeServer:
             elif act == "scroll":
                 res = self.core.call(
                     "mouse_scroll",
-                    {"delta": args.get("scroll_delta", -3), "x": x, "y": y},
+                    {
+                        "delta": args.get("scroll_delta", -3),
+                        "horizontal": args.get("horizontal", False),
+                        "x": x,
+                        "y": y,
+                    },
                 )
             else:
                 raise ValueError(f"Unsupported mouse action: {act}")
@@ -429,6 +458,7 @@ class AntigravityBridgeServer:
                             "text": args["text"],
                             "delay_ms": args.get("delay_ms", 0),
                             "press_enter": args.get("press_enter", False),
+                            "input_mode": args.get("input_mode", "auto"),
                         },
                     )
                 )
@@ -444,6 +474,7 @@ class AntigravityBridgeServer:
 
     def run_stdio_loop(self) -> None:
         """Runs standard MCP JSON-RPC 2.0 loop over stdin/stdout."""
+        _ensure_utf8_stdio()
         for raw_line in sys.stdin:
             line = raw_line.strip()
             if not line:
@@ -465,7 +496,7 @@ class AntigravityBridgeServer:
                     result = {
                         "protocolVersion": "2024-11-05",
                         "capabilities": {"tools": {"listChanged": False}},
-                        "serverInfo": {"name": "antigravity-bridge", "version": "0.2.0-turbo"},
+                        "serverInfo": {"name": "antigravity-bridge", "version": "0.4.0"},
                     }
                 elif method == "tools/list":
                     result = {"tools": self.get_mcp_tools_schema()}
@@ -495,6 +526,7 @@ class AntigravityBridgeServer:
 
 
 def main() -> None:
+    _ensure_utf8_stdio()
     server = AntigravityBridgeServer()
     try:
         server.run_stdio_loop()

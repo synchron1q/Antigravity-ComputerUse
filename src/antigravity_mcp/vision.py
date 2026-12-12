@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import base64
 import io
+import os
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -23,9 +26,45 @@ except ImportError:
 class VisionProcessor:
     """Processes raw screenshots from C# Core into annotated Vision frames for Antigravity."""
 
-    def __init__(self, captures_dir: Path | None = None) -> None:
-        self.captures_dir = captures_dir or (Path(__file__).resolve().parents[2] / "captures")
+    def __init__(self, captures_dir: Path | None = None, max_captures: int | None = None) -> None:
+        default_dir = Path(tempfile.gettempdir()) / "antigravity_bridge_captures"
+        env_dir = os.environ.get("ANTIGRAVITY_CAPTURES_DIR")
+        self.captures_dir = captures_dir or (Path(env_dir) if env_dir else default_dir)
         self.captures_dir.mkdir(parents=True, exist_ok=True)
+        env_max = max_captures if max_captures is not None else int(os.environ.get("ANTIGRAVITY_MAX_CAPTURES", "30"))
+        self.max_captures = max(5, env_max)
+
+    def prune_old_captures(self, keep_count: int | None = None) -> None:
+        """Retains only the most recent `keep_count` captures in the temporary directory."""
+        keep = self.max_captures if keep_count is None else max(0, keep_count)
+        try:
+            files = [
+                p
+                for p in self.captures_dir.iterdir()
+                if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png")
+            ]
+            if len(files) <= keep:
+                return
+            files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            for old_file in files[keep:]:
+                try:
+                    old_file.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def next_capture_path(self, prefix: str, ext: str = "jpg") -> Path:
+        """Prunes older captures and returns a fresh capture path inside %TEMP%."""
+        self.prune_old_captures(self.max_captures - 1)
+        clean_ext = ext.lstrip(".")
+        ts_ms = int(time.time() * 1000)
+        candidate = self.captures_dir / f"{prefix}_{ts_ms}.{clean_ext}"
+        idx = 1
+        while candidate.exists():
+            candidate = self.captures_dir / f"{prefix}_{ts_ms}_{idx}.{clean_ext}"
+            idx += 1
+        return candidate
 
     def process_capture(
         self,

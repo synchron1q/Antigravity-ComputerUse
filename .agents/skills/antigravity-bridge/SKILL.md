@@ -3,7 +3,7 @@ name: antigravity-bridge
 description: Turbo Computer Vision, Mouse/Keyboard HID control, Silent-Mode background window automation, Cyan-to-Blue Visual HUD, and Mandatory User Consent Guard for Windows via the Antigravity Bridge MCP server.
 ---
 
-# Antigravity Computer-Use & Silent-Mode Bridge Skill (`v0.3 Shield & Aura`)
+# Antigravity Computer-Use & Silent-Mode Bridge Skill (`v0.4 Precision & Compatibility`)
 
 Use the `antigravity-bridge` MCP tools whenever the user asks you to see the screen, control the mouse or keyboard, or automate external Windows applications in the background (**Silent-Mode**).
 
@@ -24,11 +24,19 @@ Use the `antigravity-bridge` MCP tools whenever the user asks you to see the scr
 
 ## 🌌 Визуализация Computer-Use (Cyan ↔ Deep Blue Shimmering HUD)
 
-Во время работы с компьютером шлюз автоматически включает визуальную индикацию в стиле Claude Computer-Use:
-- По краям экрана переливается **голубая ↔ темно-синяя неоновая рамка (`#00EEFF` ↔ `#2563EB`, 30 FPS)**, полностью прозрачная для кликов мыши (`WS_EX_TRANSPARENT`).
+Во время работы с компьютером шлюз показывает визуальную индикацию в стиле Claude Computer-Use:
+- По краям экрана переливается **голубая ↔ темно-синяя неоновая рамка (`#00EEFF` ↔ `#2563EB`, 30 FPS)**, прозрачная для кликов (`WS_EX_TRANSPARENT`) и исключённая из скриншотов (`WDA_EXCLUDEFROMCAPTURE`), поэтому не перекрывает метки сетки `X:800`/`X:1000` и кнопки окон на кадрах агента.
 - В верхней части экрана отображается плашка статуса **`ANTIGRAVITY COMPUTER-USE • [Текущее действие]`**.
-- В точках клика мыши отрисовывается расходящийся голубо-синий импульс.
-- Ты можешь управлять статусом на плашке через `set_overlay(visible=True, status_text="...")`.
+- **Авто-скрытие**: рамка и плашка автоматически скрываются через `15` секунд бездействия (настраивается параметром `auto_hide_seconds`, `0` — отключить). Если явно скрыть её через `set_overlay(visible=false)`, последующие действия не будут поднимать её обратно до явного включения.
+
+---
+
+## ⌨️ Режимы ввода, скролл и хранение кадров (`v0.4`)
+
+- **`keyboard_action(..., input_mode="auto")`**: автоматически определяет консольные, RDP (`mstsc`) и VM-окна (`conhost`, `powershell`, `WindowsTerminal`, `VirtualBoxVM`) и отправляет чистый ASCII через аппаратные ScanCode/VK (`VkKeyScanEx`), а для нативных GUI-окон и кириллицы использует пакетный `KEYEVENTF_UNICODE`. Для длинных команд или принудительной вставки можно указать `input_mode="clipboard"` (сохраняет и восстанавливает текст буфера обмена).
+- **`mouse_action(action="scroll", scroll_delta=..., horizontal=...)`**: принимает тики колеса (`120` на тик) и дробит крупные значения пакетами по `≤ 3` тика, избегая переполнения `Int16` и обрезки в RDP/Qt.
+- **Скриншоты в `%TEMP%`**: кадры сохраняются во временную папку `%TEMP%\antigravity_bridge_captures` с кольцевой ротацией последних `30` файлов (`ANTIGRAVITY_MAX_CAPTURES`), не засоряя рабочий стол и репозиторий.
+- **Диагностика `silent_*`**: `silent_click` и `silent_type` возвращают `is_minimized` и `warning` для свёрнутых окон и RDP-клиента `mstsc`.
 
 ---
 

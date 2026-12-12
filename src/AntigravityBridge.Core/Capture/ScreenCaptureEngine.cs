@@ -34,6 +34,7 @@ public sealed class ScreenCaptureEngine
     private string? _lastCacheKey;
     private string? _lastEncodedBase64;
     private string? _lastEncodedMime;
+    private string? _lastSavedPath;
 
     public List<MonitorInfo> GetMonitors()
     {
@@ -68,7 +69,8 @@ public sealed class ScreenCaptureEngine
         string format = "jpeg",
         int quality = 80,
         string? savePath = null,
-        List<UiElementInfo>? uiElements = null)
+        List<UiElementInfo>? uiElements = null,
+        bool drawHud = false)
     {
         Win32.EnsureDefaultDesktop();
         var screens = Screen.AllScreens;
@@ -131,14 +133,23 @@ public sealed class ScreenCaptureEngine
 
             (string frameHash, double diffPercent) = ComputeFastSignatureAndDiff(bmp);
 
-            string cacheKey = $"{frameHash}:{cursor.X}:{cursor.Y}:{drawGrid}:{gridStep}:{format}:{quality}:{(uiElements?.Count ?? 0)}";
+            string cacheKey = $"{frameHash}:{cursor.X}:{cursor.Y}:{drawGrid}:{gridStep}:{format}:{quality}:{drawHud}:{(uiElements?.Count ?? 0)}";
             string base64;
             string mimeType;
+            string? effectiveSavedPath = savePath;
 
-            if (diffPercent == 0.0 && cacheKey == _lastCacheKey && _lastEncodedBase64 != null && _lastEncodedMime != null)
+            bool canUseCache = diffPercent == 0.0
+                && cacheKey == _lastCacheKey
+                && _lastEncodedBase64 != null
+                && _lastEncodedMime != null
+                && (string.IsNullOrWhiteSpace(savePath)
+                    || (!string.IsNullOrEmpty(_lastSavedPath) && File.Exists(_lastSavedPath)));
+
+            if (canUseCache)
             {
-                base64 = _lastEncodedBase64;
-                mimeType = _lastEncodedMime;
+                base64 = _lastEncodedBase64!;
+                mimeType = _lastEncodedMime!;
+                effectiveSavedPath = _lastSavedPath ?? savePath;
             }
             else
             {
@@ -151,12 +162,14 @@ public sealed class ScreenCaptureEngine
                     drawGrid: drawGrid,
                     gridStep: gridStep,
                     useRelativeCoords: false,
-                    uiElements: uiElements);
+                    uiElements: uiElements,
+                    drawHud: drawHud);
 
                 (base64, mimeType) = EncodeBitmapFast(bmp, format, quality, savePath);
                 _lastCacheKey = cacheKey;
                 _lastEncodedBase64 = base64;
                 _lastEncodedMime = mimeType;
+                _lastSavedPath = savePath;
             }
 
             return new CaptureResult
@@ -173,7 +186,8 @@ public sealed class ScreenCaptureEngine
                 FrameHash = frameHash,
                 DiffPercent = Math.Round(diffPercent, 2),
                 ScreenChanged = diffPercent >= 0.25,
-                SavedPath = savePath
+                IsMinimized = false,
+                SavedPath = effectiveSavedPath
             };
         }
     }
@@ -193,7 +207,8 @@ public sealed class ScreenCaptureEngine
         if (!Win32.IsWindow(hwnd))
             throw new ArgumentException($"Invalid window handle: 0x{hwndValue:X}");
 
-        if (Win32.IsIconic(hwnd))
+        bool wasMinimized = Win32.IsIconic(hwnd);
+        if (wasMinimized)
         {
             Win32.ShowWindow(hwnd, Win32.SW_SHOWNOACTIVATE);
             Thread.Sleep(30);
@@ -258,7 +273,8 @@ public sealed class ScreenCaptureEngine
             drawGrid: drawGrid,
             gridStep: gridStep,
             useRelativeCoords: true,
-            uiElements: uiElements);
+            uiElements: uiElements,
+            drawHud: false);
 
         (string base64, string mimeType) = EncodeBitmapFast(bmp, format, quality, savePath);
 
@@ -276,6 +292,7 @@ public sealed class ScreenCaptureEngine
             FrameHash = frameHash,
             DiffPercent = Math.Round(diffPercent, 2),
             ScreenChanged = diffPercent >= 0.25,
+            IsMinimized = wasMinimized,
             SavedPath = savePath
         };
     }
@@ -289,7 +306,8 @@ public sealed class ScreenCaptureEngine
         bool drawGrid,
         int gridStep,
         bool useRelativeCoords,
-        List<UiElementInfo>? uiElements)
+        List<UiElementInfo>? uiElements,
+        bool drawHud = false)
     {
         int width = bmp.Width;
         int height = bmp.Height;
@@ -341,8 +359,8 @@ public sealed class ScreenCaptureEngine
                 g.DrawLine(s_cursorPen, localCx, localCy - 14, localCx, localCy + 14);
             }
 
-            // Claude-style Cyan <-> Royal Blue Shimmering Border & Top HUD Pill on full-screen captures
-            if (!useRelativeCoords && width >= 640 && height >= 480)
+            // Optional HUD border overlay inside captured bitmap (off by default so grid labels/UI never get occluded)
+            if (drawHud && !useRelativeCoords && width >= 640 && height >= 480)
             {
                 DrawCyanBlueAuraBorder(g, width, height);
             }

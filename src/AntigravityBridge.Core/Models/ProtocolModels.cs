@@ -100,6 +100,9 @@ public sealed class CaptureResult
     [JsonPropertyName("screen_changed")]
     public bool ScreenChanged { get; set; }
 
+    [JsonPropertyName("is_minimized")]
+    public bool IsMinimized { get; set; }
+
     [JsonPropertyName("saved_path")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? SavedPath { get; set; }

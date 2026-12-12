@@ -17,6 +17,7 @@ public sealed class HudOverlayService
     private readonly ManualResetEventSlim _ready = new(false);
 
     public bool IsEnabled { get; private set; } = true;
+    public int AutoHideSeconds { get; private set; } = 15;
 
     public void Start()
     {
@@ -52,6 +53,9 @@ public sealed class HudOverlayService
 
     public void NotifyAction(string statusText, int? pulseX = null, int? pulseY = null)
     {
+        if (!IsEnabled)
+            return;
+
         Start();
         if (_form is { IsDisposed: false, IsHandleCreated: true })
         {
@@ -63,19 +67,26 @@ public sealed class HudOverlayService
         }
     }
 
-    public void SetOverlayVisible(bool visible, string? statusText = null)
+    public void SetOverlayVisible(bool visible, string? statusText = null, int? autoHideSeconds = null)
     {
         Start();
         IsEnabled = visible;
+        if (autoHideSeconds.HasValue)
+        {
+            AutoHideSeconds = Math.Clamp(autoHideSeconds.Value, 0, 3600);
+        }
+
         if (_form is { IsDisposed: false, IsHandleCreated: true })
         {
+            int effectiveAutoHide = AutoHideSeconds;
             try
             {
                 _form.BeginInvoke(() =>
                 {
-                    _form.SetHudVisible(visible);
+                    _form.SetAutoHideSeconds(effectiveAutoHide);
                     if (!string.IsNullOrWhiteSpace(statusText))
-                        _form.UpdateHudState(statusText, null, null);
+                        _form.UpdateHudState(statusText, null, null, wakeIfHidden: visible);
+                    _form.SetHudVisible(visible);
                 });
             }
             catch { }
@@ -90,6 +101,7 @@ public sealed class HudOverlayService
         private DateTime _lastActivityUtc = DateTime.UtcNow;
         private (int X, int Y, float Progress)? _clickPulse;
         private bool _hudVisible = true;
+        private int _autoHideSeconds = 15;
 
         private static readonly Color s_chromaKey = Color.FromArgb(1, 2, 3);
         private static readonly Font s_pillFont = new("Segoe UI", 9.5f, FontStyle.Bold, GraphicsUnit.Point);
@@ -113,6 +125,18 @@ public sealed class HudOverlayService
 
         protected override bool ShowWithoutActivation => true;
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            try
+            {
+                Win32.SetWindowDisplayAffinity(Handle, Win32.WDA_EXCLUDEFROMCAPTURE);
+            }
+            catch
+            {
+            }
+        }
+
         protected override CreateParams CreateParams
         {
             get
@@ -124,14 +148,21 @@ public sealed class HudOverlayService
             }
         }
 
+        public void SetAutoHideSeconds(int seconds)
+        {
+            _autoHideSeconds = Math.Clamp(seconds, 0, 3600);
+        }
+
         public void SetHudVisible(bool visible)
         {
             _hudVisible = visible;
+            if (visible)
+                _lastActivityUtc = DateTime.UtcNow;
             Visible = visible;
             Invalidate();
         }
 
-        public void UpdateHudState(string statusText, int? pulseX, int? pulseY)
+        public void UpdateHudState(string statusText, int? pulseX, int? pulseY, bool wakeIfHidden = true)
         {
             _statusText = statusText;
             _lastActivityUtc = DateTime.UtcNow;
@@ -139,7 +170,7 @@ public sealed class HudOverlayService
             {
                 _clickPulse = (pulseX.Value, pulseY.Value, 0f);
             }
-            if (!_hudVisible)
+            if (wakeIfHidden && !_hudVisible)
             {
                 _hudVisible = true;
                 Visible = true;
@@ -151,6 +182,13 @@ public sealed class HudOverlayService
         {
             if (!_hudVisible)
                 return;
+
+            if (_autoHideSeconds > 0 && (DateTime.UtcNow - _lastActivityUtc).TotalSeconds >= _autoHideSeconds)
+            {
+                _hudVisible = false;
+                Visible = false;
+                return;
+            }
 
             // Smoothly advance phase for Cyan <-> Blue wave oscillation
             _phase += 0.085;
